@@ -161,16 +161,20 @@
     }
 
     const rows = [];
-    const seen = new Set();
+    const signatures = new Set();
+    let previous = [];
     const grab = async () => {
       await showOriginals();
-      for (const card of cards()) {
-        const row = parseCard(card, lang);
-        const key = [row.date, row.text.slice(0, 80)].join("|");
-        if (!row.text || seen.has(key)) continue;
-        seen.add(key);
-        rows.push(row);
-      }
+      const page = [...cards()].map((card) => parseCard(card, lang)).filter((row) => row.text);
+      const keys = page.map((row) => JSON.stringify([row.date, row.text]));
+      if (!keys.length) return;
+      const signature = JSON.stringify(keys);
+      if (signatures.has(signature)) return;
+      signatures.add(signature);
+      let k = Math.min(previous.length, keys.length);
+      while (k && !keys.slice(0, k).every((key, i) => key === previous[previous.length - k + i])) k--;
+      rows.push(...page.slice(k));
+      previous = keys;
     };
     // The page bar shows "1 2 3 4 5 ... 349": click page n if shown, otherwise the "next" arrow
     // (the last, text-less item of the bar).

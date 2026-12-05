@@ -103,15 +103,19 @@
     await setSelect("reviewListSorters", SORTS[sort] || SORTS.newest);
 
     const rows = [];
-    const seen = new Set();
+    const signatures = new Set();
+    let previous = [];
     const grab = () => {
-      for (const card of document.querySelectorAll('[data-testid="review"]')) {
-        const row = parseCard(card, lang);
-        const key = [row.date, row.title, row.text.slice(0, 80)].join("|");
-        if (seen.has(key) || !row.text) continue;
-        seen.add(key);
-        rows.push(row);
-      }
+      const page = [...document.querySelectorAll('[data-testid="review"]')].map((card) => parseCard(card, lang)).filter((row) => row.text);
+      const keys = page.map((row) => JSON.stringify([row.date, row.title, row.text]));
+      if (!keys.length) return;
+      const signature = JSON.stringify(keys);
+      if (signatures.has(signature)) return;
+      signatures.add(signature);
+      let k = Math.min(previous.length, keys.length);
+      while (k && !keys.slice(0, k).every((key, i) => key === previous[previous.length - k + i])) k--;
+      rows.push(...page.slice(k));
+      previous = keys;
     };
 
     grab();

@@ -12,7 +12,7 @@ All files live in one data folder per hotel (keep it outside this repository).
 ```
 
 - `platform` must be exactly one of `Ctrip`, `Trip.com`, `Booking.com`, `Agoda`, `Expedia`, `Meituan`, `Fliggy` (the platform names are used as keys).
-- `score` on the platform's own scale; `score_scale` is that scale (5 or 10).
+- `score` on the platform's own scale; `score_scale` is that scale (5 or 10). Use null when the page shows no score; a 0 on a 5- or 10-point scale is read as missing.
 - `text_disliked`: Booking.com's separate "dislike" paragraph, if the platform has one.
 
 ## `lowscore_<platform>.json` (optional)

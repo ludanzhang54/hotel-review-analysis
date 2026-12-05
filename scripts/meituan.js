@@ -12,10 +12,16 @@
   // stored per Meituan hotel id, so analysing two hotels in a row does not mix them
   const poi = (location.pathname.match(/poi\/(\d+)/) || [])[1] || "unknown";
   const KEY = "rs_meituan_" + poi;
-  const load = () => { try { return JSON.parse(localStorage.getItem(KEY) || "[]"); } catch (e) { return []; } };
+  const load = () => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(KEY) || "[]");
+      // Preserve rows saved by the previous collector; it did not store page boundaries.
+      return Array.isArray(saved) ? { rows: saved, signatures: [], previous: [] } : saved;
+    } catch (e) { return { rows: [], signatures: [], previous: [] }; }
+  };
   const parse = () => [...document.querySelectorAll(".feedbackCard")].map((c) => {
     const stars = [...c.querySelectorAll(".stars img")].map((i) => i.className);
-    const score = stars.reduce((s, cls) => s + (/star_full/.test(cls) ? 1 : /half/.test(cls) ? 0.5 : 0), 0);
+    const score = stars.length ? stars.reduce((s, cls) => s + (/star_full/.test(cls) ? 1 : /half/.test(cls) ? 0.5 : 0), 0) : null;
     const cm = c.querySelector(".comment");
     return {
       review_language: "zh", score, score_scale: 5,
@@ -37,10 +43,20 @@
     savePage() {
       if (/403/.test(document.title)) return "rate-limited (403): stop, wait a while, then continue from this page";
       const have = load();
-      const seen = new Set(have.map((r) => r.date + r.text.slice(0, 40)));
-      const rows = parse().filter((r) => !seen.has(r.date + r.text.slice(0, 40)));
-      localStorage.setItem(KEY, JSON.stringify(have.concat(rows)));
-      return `${rows.length} new on this page, ${have.length + rows.length} in total`;
+      const page = parse();
+      const keys = page.map((row) => JSON.stringify(row.text ? [row.date, "text", row.text] : [row.date, "score", row.score]));
+      const signature = JSON.stringify(keys);
+      if (keys.length && have.signatures.includes(signature)) return "this page was already saved";
+      let k = Math.min(have.previous.length, keys.length);
+      while (k && !keys.slice(0, k).every((key, i) => key === have.previous[have.previous.length - k + i])) k--;
+      const rows = page.slice(k);
+      if (keys.length) {
+        have.signatures.push(signature);
+        have.previous = keys;
+      }
+      have.rows.push(...rows);
+      localStorage.setItem(KEY, JSON.stringify(have));
+      return `${rows.length} new on this page, ${have.rows.length} in total`;
     },
     next() {
       const a = [...document.querySelectorAll("a")].find((x) => x.textContent.trim() === "下一页");
@@ -48,8 +64,8 @@
       a.click();
       return "clicked next page; wait 10 more seconds after it opens";
     },
-    count() { return load().length; },
-    dump(from, to) { return JSON.stringify(load().slice(from, to)); },
+    count() { return load().rows.length; },
+    dump(from, to) { return JSON.stringify(load().rows.slice(from, to)); },
   };
   return "MeituanReviews ready";
 })();

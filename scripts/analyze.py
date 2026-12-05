@@ -6,7 +6,9 @@ Purpose: merge one hotel's reviews from all platforms into a single summary (the
 
 Method:
 - A low-score review is judged by the guest's own score: below 6 on a 10-point scale (Chinese reviews need no translation).
-- Platforms are merged weighted by their published review counts; Ctrip and Trip.com are the same set of reviews and are counted once.
+- Ratings and sub-scores are merged using published review counts as weights; complaint themes are merged by the collected low-score counts of participating platforms.
+- Reported low-score shares (including time trends) use actual review counts; the Summary row weighted by platform-published negative counts remains weighted and is for reference only.
+- Ctrip and Trip.com are the same set of reviews and are counted once.
 - 12 complaint themes, with Chinese and English keywords (traditional characters are converted to simplified first).
 - Only one hotel is analysed.
 - Complaint theme = share of low-score reviews mentioning the theme, counting only dissatisfied wording (Booking: only the "disliked" part, empty parts are not counted); titles are ignored;
@@ -41,6 +43,9 @@ import pandas as pd
 
 # Low score: below 6 on a 10-point scale (below 3 on a 5-point scale). In testing this matched the "negative" count on the Ctrip page; Agoda also gives no rating words below 6.
 NEGATIVE_BELOW = 6.0
+NO_ZERO_SCALES = {5, 10}  # these rating scales have no zero score
+UNDATED_MAX_SHARE = 0.1
+RECENT_MAX_SHARE = 0.25
 MIN_NEGATIVE_REVIEWS = 5   # with fewer than 5 low-score reviews, theme shares are too unstable to conclude anything
 RECENT_DAYS = 90           # "last 90 days"
 COMPARE_DAYS = 365         # compared with "91 days to 1 year ago"
@@ -463,9 +468,22 @@ def theme_hits(text, complaints_only=False):
         return [theme for theme, words in THEMES.items()
                 if EN_PATTERNS[theme].search(lower) or any(w in simple for w in words["zh"])]
     hits = []
+    simple = simple.replace("’", "'").lower()
+    # Negated positive words indicate complaints; negated negative words do not.
+    RA = re.compile(r"\b(?:not|never|\w+n't)\s+(?!only\b|just\b)(?:(?:be|been|very|that|too|so|really|at|all|the|particularly|quite|overly|always)\s+){0,2}(clean|friendly|helpful|polite|quiet)\b")
+    RB = re.compile(r"\bno\s+(?!only\b|just\b)(?:\w+\s+)?(?:dirt|smell|smells|noise|dust|mould|mold|stains?)\b(?![\s-]+(?:insulation|isolation|proofing|reduction)\b)|\b(?:not|no|never|\w+n't)\s+(?:(?:be|been|very|that|too|so|really|at|all|the|particularly|quite|overly|always|even)\s+){0,2}(?:dirty|unclean|smelly|musty|mouldy|moldy|stained|dusty|noisy|loud|rude|expensive)\b")
+    negative_positive = {"clean": "Hygiene/smell", "friendly": "Staff/service", "helpful": "Staff/service", "polite": "Staff/service", "quiet": "Noise"}
+    extra = {negative_positive[m.group(1)] for c in CLAUSE.split(simple) for m in RA.finditer(c)}
+    simple = RB.sub(lambda m: " " * len(m.group(0)), simple)
     simple = simple.replace("坏境", "环境")  # common typo; "坏" would be read as a repair problem
     clauses = []
-    for c in CLAUSE.split(ABSENCE_ZH.sub("", simple)):
+    def mask_absence(m):
+        between = m.string[m.end(1):m.start(2)]
+        if any(word in between for word in ("打扫", "清洁", "收拾", "换", "法", "住过")):
+            return m.group(1) + ABSENCE_ZH.sub(mask_absence, m.string[m.end(1):m.end()])
+        return ""
+
+    for c in CLAUSE.split(ABSENCE_ZH.sub(mask_absence, simple)):
         # Chinese reviews often use spaces to separate clauses; English must not be cut by spaces
         clauses += c.split() if CJK.search(c) else [c]
     clauses = [c for c in clauses if c.strip()]
@@ -485,7 +503,7 @@ def theme_hits(text, complaints_only=False):
                     or (en and not any(en.group(0).startswith(n) for n in EN_NEUTRAL)):
                 hits.append(theme)
                 break
-    return hits
+    return [theme for theme in THEMES if theme in hits or theme in extra]
 
 
 def to_number(value):
@@ -570,13 +588,18 @@ def load_reviews(folder, pattern):
             df[name] = None
     df["platform"] = df["platform"].replace(LEGACY_PLATFORMS)
     df["text"] = df["text"].fillna("").astype(str).str.split().str.join(" ")
+    df["raw_language"] = df["review_language"].map(raw_lang)
     # zh-CN, zh-HK, zh_TW, en-US etc. are all merged into zh, en; traditional Chinese is also Chinese
     df["review_language"] = (df["review_language"].fillna("unknown").astype(str).str.strip().str.lower()
                              .str.split(r"[-_]").str[0].replace({"": "unknown", "cn": "zh"}))
     scale = pd.to_numeric(column(df, "score_scale", 10), errors="coerce").fillna(10)
-    df["score10"] = pd.to_numeric(column(df, "score"), errors="coerce") * 10 / scale
+    score = pd.to_numeric(column(df, "score"), errors="coerce")
+    df["score10"] = score * 10 / scale
     df["date"] = pd.to_datetime(df["date"], errors="coerce", format="mixed")
+    df.loc[(score == 0) & scale.isin(NO_ZERO_SCALES), "score10"] = float("nan")
     df = df[df["score10"].notna() | (df["text"] != "")]
+    if df.empty:
+        return df
     df["Low score"] = df["score10"].map(is_negative)
     df["Guest group"] = df["traveler_type"].map(traveller_group)
     # Complaint themes look only at the "dissatisfied" part: if Booking has a separate "disliked" part, only that part is used (praise in the liked part is not a complaint theme)
@@ -591,9 +614,10 @@ def load_reviews(folder, pattern):
     df = apply_corrections(df, folder)
     # What guests praise: only reviews that are not low-score
     df["Praise aspects"] = ["; ".join(praise_hits(t)) if neg is not True else "" for t, neg in zip(df["analysis text"], df["Low score"])]
-    # De-duplicate: only the same platform, text, date, score, country and room type count as duplicates, so identical short reviews by different guests are not deleted
+    # Keep repeated identical reviews within each source; merge only matching occurrences across files.
     keys = ["platform", "text", "date", "score10", "reviewer_country", "room_type"]
-    df = df.drop_duplicates(subset=keys)
+    df["_dup_n"] = df.groupby(["source file"] + keys, dropna=False).cumcount()
+    df = df.drop_duplicates(subset=keys + ["_dup_n"])
     return df.reset_index(drop=True)
 
 
@@ -764,21 +788,17 @@ def theme_reason(row):
 
 
 def theme_table(pool, reviews, pf):
-    """One row per platform plus "All platforms". Theme shares of all platforms = each platform's share weighted by "platform reviews x low-score share" (estimated low-score count);
+    """One row per platform plus "All platforms". Theme shares of all platforms = theme mentions divided by the collected low-score reviews of participating platforms;
     only normally collected reviews (topped-up low-score reviews are evidence quotes only and enter no ratio); platforms with fewer than 5 low-score reviews do not take part in merging."""
     rows, used, left = [], [], []
     for p in pf.scraped:
         row = {"Scope": p, **theme_shares(reviews[reviews["platform"] == p])}
-        w, _ = pf.weight(p)
-        share = platform_negative(p, reviews, pf)[0]
-        row["_weight"] = (w or 0) * (share or 0)
+        row["_weight"] = row["Low-score reviews"]
         rows.append(row)
-        if row["Low-score reviews"] >= MIN_NEGATIVE_REVIEWS and row["_weight"]:
+        if row["Low-score reviews"] >= MIN_NEGATIVE_REVIEWS:
             used.append(p)
-        elif share is None:
+        elif negative_share(reviews[reviews["platform"] == p]) is None:
             left.append(f"{p} (collected reviews have no scores)")
-        elif row["Low-score reviews"] >= MIN_NEGATIVE_REVIEWS:
-            left.append(f"{p} (no low-score reviews among the normally collected, weight cannot be estimated)")
         else:
             left.append(f"{p} (fewer than {MIN_NEGATIVE_REVIEWS} low-score reviews)")
     all_row = {"Scope": "All platforms", "Low-score reviews": sum(r["Low-score reviews"] for r in rows if r["Scope"] in used),
@@ -881,6 +901,32 @@ def platform_topics(summary):
     return pd.DataFrame(rows) if rows else pd.DataFrame(columns=["Platform"])
 
 
+def raw_lang(code):
+    """Normalize the spelling of a language code without dropping its region."""
+    if pd.isna(code):
+        return "unknown"
+    code = str(code).strip().lower().replace("_", "-")
+    if not code:
+        return "unknown"
+    parts = code.split("-")
+    if parts[0] == "cn":
+        parts[0] = "zh"
+    return "-".join(parts)
+
+
+def lang_covered(code, flags):
+    code = raw_lang(code)
+    if code == "unknown":
+        return False
+    for flag in flags:
+        flag = raw_lang(flag)
+        if flag == "unknown":
+            continue
+        if code == flag or (code.split("-")[0] == flag.split("-")[0] and ("-" not in code or "-" not in flag)):
+            return True
+    return False
+
+
 def norm_lang(code):
     """Language codes are lower-cased and reduced to the main language: zh-HK, zh_CN, ZH -> zh; cn -> zh."""
     c = re.split(r"[-_]", str(code).strip().lower())[0]
@@ -906,7 +952,10 @@ def complete_sample(reviews, summary):
             keep |= m
             used.append(p)
         elif isinstance(flag, list) and flag:
-            keep |= m & reviews["review_language"].isin(norm_langs(flag))
+            if "raw_language" in reviews.columns:
+                keep |= m & reviews["raw_language"].map(lambda code: lang_covered(code, flag))
+            else:
+                keep |= m & reviews["review_language"].isin(norm_langs(flag))
             used.append(p)
     return reviews[keep], used
 
@@ -924,14 +973,23 @@ def periods(reviews, today, complete):
         flag = complete.get(p)
         if flag is None and p == "Trip.com":
             flag = complete.get("Ctrip")
+        groups = {}
+        for source, part in df.groupby("source file"):
+            code = str(part["raw_language"].iloc[0] if "raw_language" in part.columns else part["review_language"].iloc[0])
+            key = code if code != "unknown" else source
+            groups.setdefault(key, (code, []))[1].append((source, part))
+        covered = []
+        for key, (code, items) in groups.items():
+            done = flag is True or (isinstance(flag, list) and (lang_covered(code, flag) if "raw_language" in df.columns else code in norm_langs(flag)))
+            if done or any(part["date"].notna().any() and part["date"].min() <= cut_year for _, part in items):
+                covered += [source for source, _ in items]
         langs = []
         for source, part in df.groupby("source file"):
-            lang = str(part["review_language"].iloc[0])
-            done = flag is True or (isinstance(flag, list) and lang in norm_langs(flag))
-            if done or (part["date"].notna().any() and part["date"].min() <= cut_year):
-                langs.append(lang if lang != "unknown" else source)
-        covered = [src for src, part in df.groupby("source file")
-                   if (str(part["review_language"].iloc[0]) if str(part["review_language"].iloc[0]) != "unknown" else src) in langs]
+            if source in covered:
+                lang = str(part["review_language"].iloc[0])
+                label = lang if lang != "unknown" else source
+                if label not in langs:
+                    langs.append(label)
         use = df[df["source file"].isin(covered)]
         recent = use[use["date"] >= cut_recent]
         earlier = use[(use["date"] < cut_recent) & (use["date"] >= cut_year)]
@@ -1029,9 +1087,16 @@ def overall_table(reviews, pool, pf, ratings, subs, travellers, themes, impact, 
     # Low-score count and timing: low-score reviews of all platforms count (the theme merge uses only platforms with 5+ low-score reviews, which is a different matter)
     all_negs = reviews[reviews["Low score"] == True]  # noqa: E712  ratios and counts use only normally collected reviews; topped-up low-score reviews are evidence quotes only
     recent_all = int((all_negs["date"] >= year_ago).sum())
-    add("Low-score timing", f"{len(all_negs)} low-score reviews: {recent_all} in the past year, {len(all_negs) - recent_all} earlier",
-        "Low-score reviews collected from all platforms (below 6, normally collected, topped-up low-score reviews excluded): " + ", ".join(
-            f"{pf.disp(p)} {n} reviews" for p, n in all_negs["platform"].value_counts().items()) + "; few in the past year, so these problems may no longer exist")
+    earlier_all = int((all_negs["date"].notna() & (all_negs["date"] < year_ago)).sum())
+    undated_all = int(all_negs["date"].isna().sum())
+    timing = f"{len(all_negs)} low-score reviews: {recent_all} in the past year, {earlier_all} earlier"
+    if undated_all:
+        timing += f", {undated_all} with no date"
+    timing_note = "Low-score reviews collected from all platforms (below 6, normally collected, topped-up low-score reviews excluded): " + ", ".join(
+        f"{pf.disp(p)} {n} reviews" for p, n in all_negs["platform"].value_counts().items())
+    if len(all_negs) and undated_all <= len(all_negs) * UNDATED_MAX_SHARE and recent_all <= len(all_negs) * RECENT_MAX_SHARE:
+        timing_note += "; few in the past year, so these problems may no longer exist"
+    add("Low-score timing", timing, timing_note)
     tops = top_themes(all_themes)
     if not tops:
         value = ("cannot merge" if all_themes["Low-score reviews"] == 0 and "not merged" in all_themes["Merge note"]
@@ -1040,7 +1105,7 @@ def overall_table(reviews, pool, pf, ratings, subs, travellers, themes, impact, 
     for i, (theme, share) in enumerate(tops, 1):
         k = int(neg_pool["Complaint themes"].str.contains(re.escape(theme)).sum())
         add(f"Top complaint theme {i}", f"{theme} ({share:.0%}, mentioned in {k} of {len(neg_pool)} low-score reviews)",
-            "Share of low-score reviews complaining about this theme, platforms weighted by estimated low-score count. " + all_themes["Merge note"])
+            "Share of low-score reviews complaining about this theme, merged using the collected low-score counts of participating platforms. " + all_themes["Merge note"])
     worst = impact.dropna(subset=["Impact score"])
     worst = worst[worst["Impact score"] <= -MIN_IMPACT].head(3)
     impact_platforms = [c[:-len("_complaints")] for c in impact.columns if c.endswith("_complaints")]
@@ -1098,7 +1163,7 @@ def overall_table(reviews, pool, pf, ratings, subs, travellers, themes, impact, 
     left = [f"{pf.disp(p)} ({per[p]['excluded reason']})" for p in per if per[p]["excluded reason"]]
     joined_desc = "; ".join(pf.disp(p) + " (" + ", ".join(per[p]["Language"]) + ")" for p in joined) or "none"
     how = (f"As of {today.date()}, computed from collected reviews (a different method from the platform-published overall rating above; do not compare them); "
-           f"taking part: {joined_desc}, weighted by platform review counts"
+           f"taking part: {joined_desc}; average scores weighted by platform review counts; low-score shares use actual review counts"
            + (f"; not taking part: {'; '.join(left)}" if left else ""))
     if not joined:
         add("Last 90 days vs 91 days to 1 year ago", "cannot compare", how)
@@ -1108,7 +1173,7 @@ def overall_table(reviews, pool, pf, ratings, subs, travellers, themes, impact, 
             n = sum(len(per[p][key]) for p in joined)
             k = sum(int(per[p][key]["Low score"].dropna().astype(bool).sum()) for p in joined)
             stats[key] = (wavg([(per[p][key]["score10"].mean(), pf.weight(p)[0]) for p in joined]),
-                          wavg([(negative_share(per[p][key]), pf.weight(p)[0]) for p in joined]), n, k)
+                          k / n, n, k)
         (ra, rn, rc, rk), (ea, en, ec, ek) = stats["recent"], stats["earlier"]
         if min(rc, ec) < FEW_REVIEWS:
             how += f"; one period has under {FEW_REVIEWS} reviews, so one or two extreme reviews can change the result a lot; read the low-score detail before concluding"
@@ -1212,9 +1277,9 @@ SHEET_NOTES = {
 def write_excel(tables, out):
     readme = pd.DataFrame([
         ["Low-score review", f"The rule of this report: the guest's score converted to a 10-point scale is below {NEGATIVE_BELOW:g} (below 3 on a 5-point scale). The platform's own 'negative' count (e.g. Ctrip 'negative (7)') is listed separately and may differ"],
-        ["Merging", "Platform numbers are merged weighted by published review counts, so platforms with more reviews weigh more; Ctrip and Trip.com are the same set of reviews, counted once. Which platforms were used is in the third column of 'Summary'"],
+        ["Merging", "Ratings and sub-scores are merged weighted by published review counts; complaint theme shares are merged by the collected low-score counts of participating platforms. Reported low-score shares (including time trends) use actual review counts; the extra Summary row weighted by platform-published negative counts remains weighted, for reference only. Ctrip and Trip.com are the same set of reviews, counted once. Which platforms were used is in the third column of 'Summary'"],
         ["Collected reviews", "Only reviews with text are collected (rating-only reviews are not); each language is counted by the number collected, not weighted by the real number of reviews per language"],
-        ["Low-score share", "The report always uses 'share of analysed reviews below 6' (Summary: 'Low-score share of analysed reviews'). 'Platform comparison' and the extra 'weighted by platform-published negative counts' row in Summary use the platform's own negative count (e.g. Ctrip 'negative (7)') and are kept for reference and as weights for the theme merge"],
+        ["Low-score share", "The report always uses 'share of analysed reviews below 6' (Summary: 'Low-score share of analysed reviews'). 'Platform comparison' and the extra 'weighted by platform-published negative counts' row in Summary use the platform's own negative count (e.g. Ctrip 'negative (7)') and are kept for reference only, not as weights for the theme merge"],
         ["Complaint themes", "Share of low-score reviews complaining about a theme: Booking uses only the disliked part; other platforms are cut into clauses by punctuation and spaces, and a theme word counts only if a dissatisfied wording (not, no, poor, broken, dirty, noisy, expensive ...) is within 6 characters. Automatic, with some false hits; one review can mention several themes. Reviews topped up with the 'lowest first' sort are evidence quotes only (marked in the 'Source' column of 'Low-score detail') and enter no ratio or count"],
         ["Too few low-score reviews", f"When a scope has fewer than {MIN_NEGATIVE_REVIEWS} low-score reviews, no theme conclusion is listed and it does not take part in the merged theme shares"],
         ["Published minus visible", "Estimate: reviews may be hidden, folded, or rating-only, so not all are necessarily hidden by the platform; the content is unknown and not part of this analysis"],
@@ -1252,8 +1317,15 @@ def main(folder, today=None):
     reviews["Source"] = "Collected normally"
     if len(low):
         low["Source"] = "Topped-up low-score review (evidence quote only, in no ratio)"
-    pool = pd.concat([reviews, low], ignore_index=True) if len(low) else reviews
-    pool = pool.drop_duplicates(subset=["platform", "text", "date", "score10", "reviewer_country", "room_type"])
+    keys = ["platform", "text", "date", "score10", "reviewer_country", "room_type"]
+    if low.empty:
+        pool = reviews
+    else:
+        on = keys + ["_dup_n"]
+        as_obj = {k: object for k in keys if k not in ("date", "score10")}
+        m = low.astype(as_obj).merge(reviews[on].astype(as_obj).drop_duplicates(), how="left", on=on, indicator=True)
+        low = low[(m["_merge"] == "left_only").to_numpy()]
+        pool = pd.concat([reviews, low], ignore_index=True)
     summary = load_summary(folder)
     today = pd.Timestamp(today or pd.Timestamp.today().normalize())
 
