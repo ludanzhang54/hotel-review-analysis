@@ -81,9 +81,7 @@ Pull requests are welcome: fixes when a platform changes its page, other platfor
 - WeChat: Oriental_Horizon
 - WhatsApp: +65 86796635
 - Email: ludanzhang54@gmail.com
-- YouTube (Chinese-language videos and podcast): https://www.youtube.com/@TheHotelBusiness
-- Podcast, English: *The Hotel Business* - https://rss.com/podcasts/the-hotel-business/
-- Podcast, Chinese: *张小姐看酒店生意* ("Hotel Business with Ms. Zhang") - search this name on Xiaoyuzhou, Apple Podcasts, Ximalaya or YouTube
+- Podcast: search 《张小姐看酒店生意》 on each platform
 
 ## Licence
 
