@@ -75,6 +75,8 @@ Pull requests are welcome: fixes when a platform changes its page, other platfor
 **Free consultation: tell us your situation and we will tell you honestly whether we can help.**
 
 - LinkedIn: https://www.linkedin.com/in/ludan-zhang54/
+- X: https://x.com/HotelAI_Ludan
+- Company website: https://orientalhorizon.com.cn
 - GitHub: https://github.com/ludanzhang54
 - WeChat: Oriental_Horizon
 - WhatsApp: +65 86796635
